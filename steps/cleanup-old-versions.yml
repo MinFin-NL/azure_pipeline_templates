@@ -18,8 +18,10 @@
 #   - Untags instead of deleting by tag: an unchanged rebuild can give an old tag the
 #     same digest as a kept tag, and deleting that manifest would delete the kept tags
 #     too.
-#   - Untagged manifests that a tagged image index references (per-platform images,
-#     build attestations) are kept.
+#   - Untagged manifests that a kept image needs are kept: the children of a tagged
+#     image index (per-platform images) and the referrers of a kept image (Defender
+#     for Containers vulnerability reports and their signatures, build attestations).
+#     An old image's referrers are deleted by ACR together with the image.
 #   - continueOnError defaults to true: a failed cleanup shows as a warning and doesn't
 #     fail a deploy that already succeeded.
 #
@@ -176,9 +178,12 @@ steps:
             echo "##[error]Could not list the manifests of $repo, so its untagged manifests are not deleted."
             exit 1
           fi
-          # Children of every tagged manifest. If one can't be read, this repo's untagged
-          # manifests are left alone (they might be its children) and the error is shown:
-          # before, `2>/dev/null` + pipefail + set -e ended the step without a message.
+          # Keep what a tagged manifest needs: the children of an image index, and the
+          # referrers of the image and its children (untagged artifacts that point at
+          # it, such as Defender for Containers vulnerability reports and their
+          # signatures, or build attestations). If any of that can't be read, this
+          # repo's untagged manifests are left alone and the error is shown: before,
+          # `2>/dev/null` + pipefail + set -e ended the step without a message.
           REFERENCED=" "
           CHILDREN_OK=true
           for digest in $TAGGED; do
@@ -190,6 +195,16 @@ steps:
               break
             fi
             REFERENCED+="$(printf '%s' "$children" | tr '\n' ' ') "
+            for subject in $digest $children; do
+              if ! referrers=$(az acr manifest list-referrers --registry "$ACR_NAME" --name "$repo@$subject" \
+                  --recursive --query "manifests[].digest" -o tsv 2>"$ERR_FILE"); then
+                echo "##[warning]$repo: could not list the referrers of $subject, so no untagged manifests are deleted here: $(grep -v '^WARNING' "$ERR_FILE" | tr '\n' ' ')"
+                CHILDREN_OK=false
+                FAILED=$((FAILED + 1))
+                break 2
+              fi
+              REFERENCED+="$(printf '%s' "$referrers" | tr '\n' ' ') "
+            done
           done
           $CHILDREN_OK || continue
           for digest in $UNTAGGED; do
@@ -197,8 +212,16 @@ steps:
             [[ "$IN_USE" == *" $ACR_LOGIN_SERVER/$repo@$digest "* ]] && { echo "$repo@$digest is in use, keeping it"; continue; }
             echo "Delete untagged $repo@$digest"
             if ! az acr repository delete --name "$ACR_NAME" --image "$repo@$digest" --yes --output none 2>"$ERR_FILE"; then
-              echo "##[warning]Could not delete $repo@$digest: $(tr '\n' ' ' < "$ERR_FILE")"
-              FAILED=$((FAILED + 1))
+              # The list was made before any delete. ACR deletes an image's referrers
+              # (Defender reports, signatures, attestations) and an index's children
+              # together with it, so one further down the list can be gone already.
+              # That's success, not a failure.
+              if grep -qiE 'not found|manifest unknown' "$ERR_FILE"; then
+                echo "  already deleted together with the image it belonged to"
+              else
+                echo "##[warning]Could not delete $repo@$digest: $(grep -v '^WARNING' "$ERR_FILE" | tr '\n' ' ')"
+                FAILED=$((FAILED + 1))
+              fi
             fi
           done
         done
