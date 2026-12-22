@@ -1,0 +1,54 @@
+# Metadata that makes public software easier to find.
+# See https://github.com/publiccodeyml/publiccode.yml
+publiccodeYmlVersion: "0"
+
+name: Azure pipeline templates
+url: "https://github.com/minfin-nl/azure_pipeline_templates"
+
+platforms:
+  - Azure DevOps
+
+categories:
+  - cloud-management
+  - it-development
+
+developmentStatus: beta
+softwareType: configurationFiles
+
+organisation:
+  name: Ministerie van Financiën
+  uri: "https://www.rijksoverheid.nl/ministeries/ministerie-van-financien"
+
+description:
+  en:
+    shortDescription: >-
+      Shared Azure DevOps pipeline templates, such as cleaning up old container images.
+    longDescription: >
+      Azure DevOps pipeline templates that several projects can share. A pipeline
+      declares this repository as a resource, pinned to a tag, and includes the
+      template as a step.
+
+
+      The cleanup template runs after a deploy. It keeps the last few images in each
+      Azure Container Registry repository you list, and the last few revisions of each
+      Container App. It keeps images that a container app or job in the subscription
+      still runs, so projects that share a registry don't remove each other's images.
+    features:
+      - Remove old image tags and untagged manifests from Azure Container Registry
+      - Limit the number of inactive Container Apps revisions
+      - Keep images that are still in use in the subscription
+
+legal:
+  license: EUPL-1.2
+  mainCopyrightOwner: Ministerie van Financiën
+
+maintenance:
+  type: internal
+  contacts:
+    - name: Ministerie van Financiën
+      email: github@minfin.nl
+
+localisation:
+  localisationReady: false
+  availableLanguages:
+    - en

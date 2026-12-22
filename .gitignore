@@ -1,0 +1,19 @@
+# Editors
+.idea/
+*.iml
+.vscode/
+*.swp
+
+# Operating systems
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and temporary files
+*.log
+*.tmp

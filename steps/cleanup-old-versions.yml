@@ -1,0 +1,188 @@
+# Keep only the last N versions of a deployment's images and Container Apps revisions.
+#
+# What it does:
+#   1. Sets maxInactiveRevisions = keepVersions-1 on every listed container app, so
+#      each app keeps its active revisions + keepVersions-1 inactive ones.
+#   2. In every listed ACR repository, untags all but the newest keepVersions tags
+#      matching tagPattern (default: numeric build ids, so `latest` is never touched),
+#      then deletes manifests that no tag points at anymore, so their layers are freed.
+#
+# Safety:
+#   - Never removes an image that any container app or job in the subscription runs
+#     right now (containers + initContainers), nor imageTag (this run's build). That
+#     covers re-running an old build, and other projects that pull from the same ACR.
+#     For apps it checks every active revision, so an older one that still gets traffic
+#     (traffic splitting, or a new revision that failed to start) keeps its image.
+#     If a lookup fails, or finds no image from this registry at all (e.g. the service
+#     connection can't read the apps), it deletes nothing.
+#   - Untags instead of deleting by tag: an unchanged rebuild can give an old tag the
+#     same digest as a kept tag, and deleting that manifest would delete the kept tags
+#     too.
+#   - Untagged manifests that a tagged image index references (per-platform images,
+#     build attestations) are kept.
+#   - continueOnError defaults to true: a failed cleanup shows as a warning and doesn't
+#     fail a deploy that already succeeded.
+#
+# Put it after the deploy steps, so every app is on the new image first. Once its
+# image is gone, an older revision can't be reactivated.
+#
+# Permissions for the service connection: write on the listed container apps, read on
+# all container apps/jobs in the subscription, and delete on the ACR.
+
+parameters:
+  - name: azureSubscription
+    type: string
+  - name: resourceGroup        # resource group of the listed container apps
+    type: string
+  - name: registry             # ACR name; empty = the first ACR in resourceGroup
+    type: string
+    default: ''
+  - name: apps                 # container apps whose revisions to limit
+    type: object
+    default: []
+  - name: repos                # ACR repositories to prune
+    type: object
+    default: []
+  - name: keepVersions         # versions to keep, the live one included
+    type: number
+    default: 3
+  - name: tagPattern           # extended regex; only matching tags are pruned
+    type: string
+    default: '^[0-9]+$'
+  - name: imageTag             # this run's tag, always kept
+    type: string
+    default: $(Build.BuildId)
+  - name: displayName
+    type: string
+    default: Clean up old images and revisions
+  - name: continueOnError
+    type: boolean
+    default: true
+
+steps:
+  - task: AzureCLI@2
+    displayName: ${{ parameters.displayName }}
+    continueOnError: ${{ parameters.continueOnError }}
+    env:
+      CLEANUP_RESOURCE_GROUP: ${{ parameters.resourceGroup }}
+      CLEANUP_REGISTRY: ${{ parameters.registry }}
+      CLEANUP_APPS: ${{ join(' ', parameters.apps) }}
+      CLEANUP_REPOS: ${{ join(' ', parameters.repos) }}
+      CLEANUP_KEEP: ${{ parameters.keepVersions }}
+      CLEANUP_TAG_PATTERN: ${{ parameters.tagPattern }}
+      CLEANUP_IMAGE_TAG: ${{ parameters.imageTag }}
+    inputs:
+      azureSubscription: ${{ parameters.azureSubscription }}
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        KEEP="$CLEANUP_KEEP"
+        RG="$CLEANUP_RESOURCE_GROUP"
+        [[ "$KEEP" =~ ^[1-9][0-9]*$ ]] || { echo "##[error]keepVersions must be a positive integer, got '$KEEP'"; exit 1; }
+
+        # 1. Revisions: the active ones + KEEP-1 inactive. This is a configuration
+        # change, so it doesn't create a new revision; apps already set are skipped.
+        MAX_INACTIVE=$((KEEP - 1))
+        for app in $CLEANUP_APPS; do
+          current=$(az containerapp show --name "$app" --resource-group "$RG" \
+            --query properties.configuration.maxInactiveRevisions -o tsv)
+          if [ "$current" != "$MAX_INACTIVE" ]; then
+            echo "$app: maxInactiveRevisions ${current:-<default>} -> $MAX_INACTIVE"
+            az containerapp update --name "$app" --resource-group "$RG" \
+              --max-inactive-revisions "$MAX_INACTIVE" --output none
+          fi
+        done
+
+        [ -n "${CLEANUP_REPOS// /}" ] || { echo "No repos given; images left alone."; exit 0; }
+
+        # 2. Images.
+        if [ -n "$CLEANUP_REGISTRY" ]; then
+          ACR_NAME="$CLEANUP_REGISTRY"
+        else
+          ACR_NAME=$(az acr list --resource-group "$RG" --query "[0].name" -o tsv)
+        fi
+        [ -n "$ACR_NAME" ] || { echo "##[error]No ACR given and none found in $RG"; exit 1; }
+        ACR_LOGIN_SERVER=$(az acr show --name "$ACR_NAME" --query loginServer -o tsv)
+
+        # Everything that runs right now, in every container app and job in the
+        # subscription, so other projects that pull from this ACR are protected too.
+        IN_USE=" "
+        for kind in "containerapp" "containerapp job"; do
+          IN_USE+="$(az $kind list \
+            --query "[].properties.template.[containers, initContainers][][].image" -o tsv \
+            | tr '\t\n' '  ') "
+        done
+
+        # The list above only has each app's latest template. Older revisions can still
+        # be active, so add the images of every active revision (`revision list` leaves
+        # out inactive ones). One file per app keeps the parallel output apart.
+        APP_LIST=$(az containerapp list --query "[].[name, resourceGroup]" -o tsv)
+        REVISION_DIR=$(mktemp -d)
+        export REVISION_DIR
+        if ! printf '%s\n' "$APP_LIST" | xargs -r -n 2 -P 4 bash -c '
+          az containerapp revision list --name "$1" --resource-group "$2" \
+            --query "[].properties.template.[containers, initContainers][][].image" -o tsv \
+            > "$REVISION_DIR/$2.$1"' _; then
+          echo "##[error]Could not read the active revisions of every app, so no images are deleted."
+          exit 1
+        fi
+        IN_USE+="$(find "$REVISION_DIR" -type f -exec cat {} + | tr '\t\n' '  ') "
+        rm -rf "$REVISION_DIR"
+
+        if [[ "$IN_USE" != *" $ACR_LOGIN_SERVER/"* ]]; then
+          echo "##[warning]No running image from $ACR_LOGIN_SERVER found; can't tell what's in use, so no images are deleted."
+          exit 0
+        fi
+
+        for repo in $CLEANUP_REPOS; do
+          if ! az acr repository show --name "$ACR_NAME" --repository "$repo" --output none 2>/dev/null; then
+            echo "$repo: not in $ACR_NAME, skipped"; continue
+          fi
+
+          # Matching tags, newest first. Numeric tags sort by value (build ids), any
+          # other pattern by push time.
+          if [ "$CLEANUP_TAG_PATTERN" = '^[0-9]+$' ]; then
+            mapfile -t tags < <(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" -o tsv \
+              | grep -E "$CLEANUP_TAG_PATTERN" | sort -rn || true)
+          else
+            mapfile -t tags < <(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
+              --orderby time_desc -o tsv | grep -E "$CLEANUP_TAG_PATTERN" || true)
+          fi
+          for tag in "${tags[@]:$KEEP}"; do
+            if [[ "$IN_USE" == *" $ACR_LOGIN_SERVER/$repo:$tag "* || "$tag" == "$CLEANUP_IMAGE_TAG" ]]; then
+              echo "$repo:$tag is in use, keeping it"; continue
+            fi
+            echo "Untag $repo:$tag"
+            az acr repository untag --name "$ACR_NAME" --image "$repo:$tag"
+          done
+
+          # Delete manifests no tag points at anymore, except the children of a tagged
+          # image index. The children of an old, untagged index are deleted with it.
+          # The listings go into variables first: a failed command inside `for ... in $()`
+          # wouldn't stop the script, and it would delete manifests that are still needed.
+          if ! TAGGED=$(az acr manifest list-metadata --registry "$ACR_NAME" --name "$repo" \
+              --query "[?tags].digest" -o tsv) \
+            || ! UNTAGGED=$(az acr manifest list-metadata --registry "$ACR_NAME" --name "$repo" \
+              --query "[?!tags].digest" -o tsv); then
+            echo "##[error]Could not list the manifests of $repo, so its untagged manifests are not deleted."
+            exit 1
+          fi
+          REFERENCED=" "
+          for digest in $TAGGED; do
+            REFERENCED+="$(az acr manifest show --registry "$ACR_NAME" --name "$repo@$digest" \
+              --query "manifests[].digest" -o tsv 2>/dev/null | tr '\n' ' ') "
+          done
+          for digest in $UNTAGGED; do
+            [[ "$REFERENCED" == *" $digest "* ]] && continue
+            [[ "$IN_USE" == *" $ACR_LOGIN_SERVER/$repo@$digest "* ]] && { echo "$repo@$digest is in use, keeping it"; continue; }
+            echo "Delete untagged $repo@$digest"
+            az acr repository delete --name "$ACR_NAME" --image "$repo@$digest" --yes --output none
+          done
+        done
+
+        echo "Tags left per repository:"
+        for repo in $CLEANUP_REPOS; do
+          echo "  $repo: $(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
+            --orderby time_desc -o tsv 2>/dev/null | tr '\n' ' ')"
+        done
