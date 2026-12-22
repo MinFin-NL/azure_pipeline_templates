@@ -141,6 +141,8 @@ steps:
           exit 0
         fi
 
+        ERR_FILE=$(mktemp)
+        FAILED=0
         for repo in $CLEANUP_REPOS; do
           if ! az acr repository show --name "$ACR_NAME" --repository "$repo" --output none 2>/dev/null; then
             echo "$repo: not in $ACR_NAME, skipped"; continue
@@ -174,16 +176,30 @@ steps:
             echo "##[error]Could not list the manifests of $repo, so its untagged manifests are not deleted."
             exit 1
           fi
+          # Children of every tagged manifest. If one can't be read, this repo's untagged
+          # manifests are left alone (they might be its children) and the error is shown:
+          # before, `2>/dev/null` + pipefail + set -e ended the step without a message.
           REFERENCED=" "
+          CHILDREN_OK=true
           for digest in $TAGGED; do
-            REFERENCED+="$(az acr manifest show --registry "$ACR_NAME" --name "$repo@$digest" \
-              --query "manifests[].digest" -o tsv 2>/dev/null | tr '\n' ' ') "
+            if ! children=$(az acr manifest show --registry "$ACR_NAME" --name "$repo@$digest" \
+                --query "manifests[].digest" -o tsv 2>"$ERR_FILE"); then
+              echo "##[warning]$repo: could not read manifest $digest, so no untagged manifests are deleted here: $(grep -v '^WARNING' "$ERR_FILE" | tr '\n' ' ')"
+              CHILDREN_OK=false
+              FAILED=$((FAILED + 1))
+              break
+            fi
+            REFERENCED+="$(printf '%s' "$children" | tr '\n' ' ') "
           done
+          $CHILDREN_OK || continue
           for digest in $UNTAGGED; do
             [[ "$REFERENCED" == *" $digest "* ]] && continue
             [[ "$IN_USE" == *" $ACR_LOGIN_SERVER/$repo@$digest "* ]] && { echo "$repo@$digest is in use, keeping it"; continue; }
             echo "Delete untagged $repo@$digest"
-            az acr repository delete --name "$ACR_NAME" --image "$repo@$digest" --yes --output none
+            if ! az acr repository delete --name "$ACR_NAME" --image "$repo@$digest" --yes --output none 2>"$ERR_FILE"; then
+              echo "##[warning]Could not delete $repo@$digest: $(tr '\n' ' ' < "$ERR_FILE")"
+              FAILED=$((FAILED + 1))
+            fi
           done
         done
 
@@ -192,3 +208,8 @@ steps:
           echo "  $repo: $(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
             --orderby time_desc -o tsv 2>/dev/null | tr '\n' ' ')"
         done
+        rm -f "$ERR_FILE"
+        if [ "$FAILED" -gt 0 ]; then
+          echo "##[error]$FAILED cleanup action(s) failed; see the warnings above."
+          exit 1
+        fi
