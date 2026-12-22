@@ -83,14 +83,20 @@ steps:
 
         # 1. Revisions: the active ones + KEEP-1 inactive. This is a configuration
         # change, so it doesn't create a new revision; apps already set are skipped.
+        # Set with a merge-PATCH: `az containerapp update --max-inactive-revisions` only
+        # exists in the containerapp CLI extension, which the build agent doesn't have
+        # ("unrecognized arguments"). The PATCH leaves every other setting as it is.
         MAX_INACTIVE=$((KEEP - 1))
         for app in $CLEANUP_APPS; do
           current=$(az containerapp show --name "$app" --resource-group "$RG" \
             --query properties.configuration.maxInactiveRevisions -o tsv)
           if [ "$current" != "$MAX_INACTIVE" ]; then
             echo "$app: maxInactiveRevisions ${current:-<default>} -> $MAX_INACTIVE"
-            az containerapp update --name "$app" --resource-group "$RG" \
-              --max-inactive-revisions "$MAX_INACTIVE" --output none
+            app_id=$(az containerapp show --name "$app" --resource-group "$RG" --query id -o tsv)
+            az rest --method patch \
+              --url "https://management.azure.com${app_id}?api-version=2024-03-01" \
+              --body "{\"properties\":{\"configuration\":{\"maxInactiveRevisions\":$MAX_INACTIVE}}}" \
+              --output none
           fi
         done
 
