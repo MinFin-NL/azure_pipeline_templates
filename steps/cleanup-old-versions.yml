@@ -22,6 +22,7 @@
 #     image index (per-platform images) and the referrers of a kept image (Defender
 #     for Containers vulnerability reports and their signatures, build attestations).
 #     An old image's referrers are deleted by ACR together with the image.
+#   - Registry calls are retried on connection errors and throttling (5 tries).
 #   - continueOnError defaults to true: a failed cleanup shows as a warning and doesn't
 #     fail a deploy that already succeeded.
 #
@@ -105,6 +106,29 @@ steps:
         [ -n "${CLEANUP_REPOS// /}" ] || { echo "No repos given; images left alone."; exit 0; }
 
         # 2. Images.
+        # `az acr ...` with retries: a cleanup makes hundreds of calls, and now and then
+        # the registry doesn't answer one. Only connection errors and throttling are
+        # retried; any other error is returned straight away.
+        acr() {
+          local out err attempt=1 delay=5 rc
+          out=$(mktemp); err=$(mktemp)
+          while true; do
+            rc=0
+            az acr "$@" >"$out" 2>"$err" || rc=$?
+            if [ "$rc" -eq 0 ] || [ "$attempt" -ge 5 ] || ! grep -qiE \
+              'could not connect|connection (reset|aborted|refused|error)|timed out|max retries|too ?many ?requests|service unavailable|bad gateway|gateway time-?out' "$err"; then
+              break
+            fi
+            echo "Registry didn't answer (attempt $attempt of 5), retrying in ${delay}s" >&2
+            sleep "$delay"
+            attempt=$((attempt + 1)); delay=$((delay * 2))
+          done
+          cat "$err" >&2
+          [ "$rc" -ne 0 ] || cat "$out"
+          rm -f "$out" "$err"
+          return "$rc"
+        }
+
         if [ -n "$CLEANUP_REGISTRY" ]; then
           ACR_NAME="$CLEANUP_REGISTRY"
         else
@@ -146,17 +170,17 @@ steps:
         ERR_FILE=$(mktemp)
         FAILED=0
         for repo in $CLEANUP_REPOS; do
-          if ! az acr repository show --name "$ACR_NAME" --repository "$repo" --output none 2>/dev/null; then
+          if ! acr repository show --name "$ACR_NAME" --repository "$repo" --output none 2>/dev/null; then
             echo "$repo: not in $ACR_NAME, skipped"; continue
           fi
 
           # Matching tags, newest first. Numeric tags sort by value (build ids), any
           # other pattern by push time.
           if [ "$CLEANUP_TAG_PATTERN" = '^[0-9]+$' ]; then
-            mapfile -t tags < <(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" -o tsv \
+            mapfile -t tags < <(acr repository show-tags --name "$ACR_NAME" --repository "$repo" -o tsv \
               | grep -E "$CLEANUP_TAG_PATTERN" | sort -rn || true)
           else
-            mapfile -t tags < <(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
+            mapfile -t tags < <(acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
               --orderby time_desc -o tsv | grep -E "$CLEANUP_TAG_PATTERN" || true)
           fi
           for tag in "${tags[@]:$KEEP}"; do
@@ -164,16 +188,22 @@ steps:
               echo "$repo:$tag is in use, keeping it"; continue
             fi
             echo "Untag $repo:$tag"
-            az acr repository untag --name "$ACR_NAME" --image "$repo:$tag"
+            if ! acr repository untag --name "$ACR_NAME" --image "$repo:$tag" 2>"$ERR_FILE"; then
+              # A retry can find the tag gone already: the first try did arrive.
+              if ! grep -qiE 'not found|manifest unknown|tag unknown' "$ERR_FILE"; then
+                echo "##[error]Could not untag $repo:$tag: $(grep -v '^WARNING' "$ERR_FILE" | tr '\n' ' ')"
+                exit 1
+              fi
+            fi
           done
 
           # Delete manifests no tag points at anymore, except the children of a tagged
           # image index. The children of an old, untagged index are deleted with it.
           # The listings go into variables first: a failed command inside `for ... in $()`
           # wouldn't stop the script, and it would delete manifests that are still needed.
-          if ! TAGGED=$(az acr manifest list-metadata --registry "$ACR_NAME" --name "$repo" \
+          if ! TAGGED=$(acr manifest list-metadata --registry "$ACR_NAME" --name "$repo" \
               --query "[?tags].digest" -o tsv) \
-            || ! UNTAGGED=$(az acr manifest list-metadata --registry "$ACR_NAME" --name "$repo" \
+            || ! UNTAGGED=$(acr manifest list-metadata --registry "$ACR_NAME" --name "$repo" \
               --query "[?!tags].digest" -o tsv); then
             echo "##[error]Could not list the manifests of $repo, so its untagged manifests are not deleted."
             exit 1
@@ -187,7 +217,7 @@ steps:
           REFERENCED=" "
           CHILDREN_OK=true
           for digest in $TAGGED; do
-            if ! children=$(az acr manifest show --registry "$ACR_NAME" --name "$repo@$digest" \
+            if ! children=$(acr manifest show --registry "$ACR_NAME" --name "$repo@$digest" \
                 --query "manifests[].digest" -o tsv 2>"$ERR_FILE"); then
               echo "##[warning]$repo: could not read manifest $digest, so no untagged manifests are deleted here: $(grep -v '^WARNING' "$ERR_FILE" | tr '\n' ' ')"
               CHILDREN_OK=false
@@ -196,7 +226,7 @@ steps:
             fi
             REFERENCED+="$(printf '%s' "$children" | tr '\n' ' ') "
             for subject in $digest $children; do
-              if ! referrers=$(az acr manifest list-referrers --registry "$ACR_NAME" --name "$repo@$subject" \
+              if ! referrers=$(acr manifest list-referrers --registry "$ACR_NAME" --name "$repo@$subject" \
                   --recursive --query "manifests[].digest" -o tsv 2>"$ERR_FILE"); then
                 echo "##[warning]$repo: could not list the referrers of $subject, so no untagged manifests are deleted here: $(grep -v '^WARNING' "$ERR_FILE" | tr '\n' ' ')"
                 CHILDREN_OK=false
@@ -211,7 +241,7 @@ steps:
             [[ "$REFERENCED" == *" $digest "* ]] && continue
             [[ "$IN_USE" == *" $ACR_LOGIN_SERVER/$repo@$digest "* ]] && { echo "$repo@$digest is in use, keeping it"; continue; }
             echo "Delete untagged $repo@$digest"
-            if ! az acr repository delete --name "$ACR_NAME" --image "$repo@$digest" --yes --output none 2>"$ERR_FILE"; then
+            if ! acr repository delete --name "$ACR_NAME" --image "$repo@$digest" --yes --output none 2>"$ERR_FILE"; then
               # The list was made before any delete. ACR deletes an image's referrers
               # (Defender reports, signatures, attestations) and an index's children
               # together with it, so one further down the list can be gone already.
@@ -228,7 +258,7 @@ steps:
 
         echo "Tags left per repository:"
         for repo in $CLEANUP_REPOS; do
-          echo "  $repo: $(az acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
+          echo "  $repo: $(acr repository show-tags --name "$ACR_NAME" --repository "$repo" \
             --orderby time_desc -o tsv 2>/dev/null | tr '\n' ' ')"
         done
         rm -f "$ERR_FILE"
